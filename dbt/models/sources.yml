@@ -1,9 +1,8 @@
 version: 2
-
 sources:
   - name: public
-    database: credit_risk_db
+    database: credit_risk_db_v2
     schema: public
     tables:
       - name: loans_raw
-        description: "Raw scored loan dataset from Python audit"
+        description: Full scored loan dataset from the Python audit.

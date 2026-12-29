@@ -1,19 +1,16 @@
--- ============================================================
--- 01_setup_cleaning.sql
--- Credit Risk Blind Spots Project
+-- Credit Risk Blind Spots
 -- Author: Rohit Mendhekar
--- Description: Table creation, data load, lookup tables,
---              and data cleaning
--- ============================================================
+-- Run on a fresh credit_risk_db_v2 database only.
+-- Existing loaded database: execute only Section 5 for final validation.
+-- Raw scored values are preserved; standardization occurs in dbt staging.
 
+SELECT current_database();
 
--- ============================================================
 -- SECTION 1 — CREATE TABLES
--- ============================================================
-
 
 -- Main table
 CREATE TABLE loans_raw (
+    id                      VARCHAR(20) PRIMARY KEY,
     loan_amnt               NUMERIC,
     funded_amnt             NUMERIC,
     term                    VARCHAR(20),
@@ -24,6 +21,7 @@ CREATE TABLE loans_raw (
     home_ownership          VARCHAR(20),
     annual_inc              NUMERIC,
     verification_status     VARCHAR(50),
+    issue_d                 VARCHAR(10),
     loan_status             VARCHAR(100),
     purpose                 VARCHAR(50),
     addr_state              VARCHAR(5),
@@ -37,67 +35,74 @@ CREATE TABLE loans_raw (
     total_acc               NUMERIC,
     mort_acc                NUMERIC,
     pub_rec_bankruptcies    NUMERIC,
+    issue_year              INTEGER,
     flag_emp_missing        INTEGER,
     flag_income_zero        INTEGER,
     flag_income_extreme     INTEGER,
-    flag_revol_extreme      INTEGER,
+    flag_high_utilization   INTEGER,
     flag_dti_extreme        INTEGER,
     flag_dti_negative       INTEGER,
-    flag_home_unknown       INTEGER,
+    flag_home_nonstandard   INTEGER,
     flag_null_any           INTEGER,
     total_issues            INTEGER,
     quality_label           VARCHAR(20),
-    is_default              NUMERIC
+    is_default              INTEGER
 );
 
 
--- State to region lookup table
-CREATE TABLE state_region (
-    addr_state      VARCHAR(5),
-    state_name      VARCHAR(50),
-    region          VARCHAR(30),
-    region_group    VARCHAR(20)
-);
 
 
--- Grade risk profile lookup table
-CREATE TABLE grade_risk_profile (
-    grade               VARCHAR(5),
-    risk_category       VARCHAR(30),
-    expected_rate       NUMERIC
-);
-
-
--- Verify tables created
-SELECT table_name 
-FROM information_schema.tables 
+SELECT COUNT(*) AS total_columns
+FROM information_schema.columns
 WHERE table_schema = 'public'
-ORDER BY table_name;
+  AND table_name = 'loans_raw';
 
 
--- ============================================================
 -- SECTION 2 — LOAD DATA
--- ============================================================
 
--- Load main dataset
+-- Load the full V2 dataset
 COPY loans_raw
-FROM 'D:/CDAC_DBDA/Analysis_Project_Resume/Project_2/loans_final_scored.csv'
+FROM '/path/to/loans_final_scored_v2.csv'
 DELIMITER ','
 CSV HEADER;
 
--- Verify load
-SELECT quality_label, COUNT(*) AS total_records
-FROM loans_raw
-GROUP BY quality_label
-ORDER BY total_records DESC;
 
+-- Verify load against Python validation
+SELECT
+    COUNT(*) AS total_loans,
+    COUNT(DISTINCT id) AS unique_ids,
+    COUNT(is_default) AS known_outcomes,
+    SUM(is_default) AS default_loans,
+    COUNT(*) FILTER (WHERE is_default = 0) AS non_default_loans,
+    COUNT(*) FILTER (WHERE is_default IS NULL) AS unknown_outcomes,
+    COUNT(*) FILTER (WHERE quality_label = 'CLEAN') AS clean,
+    COUNT(*) FILTER (WHERE quality_label = 'MINOR_ISSUE') AS minor_issue,
+    COUNT(*) FILTER (WHERE quality_label = 'SUSPECT') AS suspect,
+    COUNT(*) FILTER (WHERE quality_label = 'DIRTY') AS dirty
+FROM loans_raw;
 
+-- SECTION 3 — CREATE LOOKUP TABLES
+CREATE TABLE state_region (
+    addr_state VARCHAR(5) PRIMARY KEY,
+    state_name VARCHAR(50),
+    region VARCHAR(30),
+    region_group VARCHAR(20)
+);
 
--- ============================================================
--- SECTION 3 — INSERT LOOKUP DATA
--- ============================================================
+CREATE TABLE grade_risk_profile (
+    grade VARCHAR(5) PRIMARY KEY,
+    risk_category VARCHAR(30),
+    assumed_default_rate NUMERIC
+);
 
--- State to Region Mapping
+COMMENT ON COLUMN grade_risk_profile.assumed_default_rate IS
+'Analyst-assumed benchmark (%), not an official Lending Club rate';
+
+SELECT table_name FROM information_schema.tables
+WHERE table_schema = 'public' ORDER BY table_name;
+
+-- SECTION 4 — INSERT LOOKUP DATA
+-- State to region mapping
 INSERT INTO state_region (addr_state, state_name, region, region_group) VALUES
 ('CT', 'Connecticut',          'New England',      'Northeast'),
 ('ME', 'Maine',                'New England',      'Northeast'),
@@ -151,16 +156,15 @@ INSERT INTO state_region (addr_state, state_name, region, region_group) VALUES
 ('OR', 'Oregon',               'Pacific',          'West'),
 ('WA', 'Washington',           'Pacific',          'West');
 
--- Verify
+SELECT COUNT(*) AS total_states, COUNT(DISTINCT addr_state) AS distinct_states
+FROM state_region;
+
 SELECT region_group, COUNT(*) AS states
-FROM state_region
-GROUP BY region_group
-ORDER BY region_group;
+FROM state_region GROUP BY region_group ORDER BY region_group;
 
-
--- Grade Risk Profile
+-- Assumed grade benchmarks
 INSERT INTO grade_risk_profile 
-    (grade, risk_category, expected_rate) VALUES
+    (grade, risk_category, assumed_default_rate) VALUES
 ('A', 'Very Low Risk',        5.0),
 ('B', 'Low Risk',             8.0),
 ('C', 'Medium Risk',          13.0),
@@ -169,129 +173,41 @@ INSERT INTO grade_risk_profile
 ('F', 'Speculative',          30.0),
 ('G', 'Highly Speculative',   35.0);
 
--- Verify
-SELECT * FROM grade_risk_profile
-ORDER BY expected_rate;
+SELECT * FROM grade_risk_profile ORDER BY grade;
 
+-- Expect zero unmatched states and grades
+SELECT DISTINCT l.addr_state FROM loans_raw l
+LEFT JOIN state_region s ON l.addr_state = s.addr_state
+WHERE s.addr_state IS NULL;
 
+SELECT DISTINCT l.grade FROM loans_raw l
+LEFT JOIN grade_risk_profile g ON l.grade = g.grade
+WHERE g.grade IS NULL;
 
+-- Expect 2,260,668 rows for each join
+SELECT COUNT(*) AS state_join_records FROM loans_raw l
+JOIN state_region s ON l.addr_state = s.addr_state;
 
+SELECT COUNT(*) AS grade_join_records FROM loans_raw l
+JOIN grade_risk_profile g ON l.grade = g.grade;
 
-
--- ============================================================
--- SECTION 4 — DATA CLEANING
--- ============================================================
-
--- Check counts before cleaning
-SELECT 'Before Cleaning' AS stage,
-    COUNT(*) AS total_records
+-- SECTION 5 — DATA INTEGRITY VALIDATION
+-- No in-place updates: retain original scored values and flags.
+-- Expected: 2260668, 583, 7343, 2, 1232, 9 respectively.
+SELECT
+    COUNT(*) AS total_loans,
+    COUNT(*) FILTER (WHERE annual_inc > 1000000) AS extreme_income,
+    COUNT(*) FILTER (WHERE revol_util > 100) AS high_utilization,
+    COUNT(*) FILTER (WHERE dti < 0) AS negative_dti,
+    COUNT(*) FILTER (WHERE home_ownership IN ('ANY', 'OTHER', 'NONE')) AS nonstandard_home,
+    COUNT(DISTINCT loan_status) AS distinct_loan_statuses
 FROM loans_raw;
 
-
--- CLEAN 1 — Standardize emp_length
--- Convert inconsistent strings to numeric values
-UPDATE loans_raw
-SET emp_length = CASE
-    WHEN emp_length = '< 1 year'  THEN '0'
-    WHEN emp_length = '1 year'    THEN '1'
-    WHEN emp_length = '2 years'   THEN '2'
-    WHEN emp_length = '3 years'   THEN '3'
-    WHEN emp_length = '4 years'   THEN '4'
-    WHEN emp_length = '5 years'   THEN '5'
-    WHEN emp_length = '6 years'   THEN '6'
-    WHEN emp_length = '7 years'   THEN '7'
-    WHEN emp_length = '8 years'   THEN '8'
-    WHEN emp_length = '9 years'   THEN '9'
-    WHEN emp_length = '10+ years' THEN '10'
-    WHEN emp_length IS NULL       THEN NULL
-    ELSE NULL
-END;
-
--- Verify
-SELECT emp_length, COUNT(*) AS total
-FROM loans_raw
-GROUP BY emp_length
-ORDER BY emp_length;
-
-
--- CLEAN 2 — Cap extreme annual_inc at 99th percentile
-UPDATE loans_raw
-SET annual_inc = (
-    SELECT PERCENTILE_CONT(0.99)
-    WITHIN GROUP (ORDER BY annual_inc)
-    FROM loans_raw
-    WHERE annual_inc IS NOT NULL
-)
-WHERE annual_inc > (
-    SELECT PERCENTILE_CONT(0.99)
-    WITHIN GROUP (ORDER BY annual_inc)
-    FROM loans_raw
-    WHERE annual_inc IS NOT NULL
-);
-
--- Verify
-SELECT 
-    MIN(annual_inc)  AS min_income,
-    MAX(annual_inc)  AS max_income,
-    ROUND(AVG(annual_inc), 2) AS avg_income
-FROM loans_raw;
-
-
--- CLEAN 3 — Cap impossible revol_util values
-UPDATE loans_raw
-SET revol_util = 100
-WHERE revol_util > 100;
-
--- Verify
-SELECT 
-    MAX(revol_util) AS max_revol_util,
-    COUNT(*) FILTER (WHERE revol_util > 100) AS still_over_100
-FROM loans_raw;
-
-
--- CLEAN 4 — Fix negative dti values
-UPDATE loans_raw
-SET dti = NULL
-WHERE dti < 0;
-
--- Verify
-SELECT 
-    MIN(dti) AS min_dti,
-    COUNT(*) FILTER (WHERE dti < 0) AS negative_dti
-FROM loans_raw;
-
-
--- CLEAN 5 — Standardize home_ownership
-UPDATE loans_raw
-SET home_ownership = 'OTHER'
-WHERE home_ownership IN ('ANY', 'NONE');
-
--- Verify
-SELECT home_ownership, COUNT(*) AS total
-FROM loans_raw
-GROUP BY home_ownership
-ORDER BY total DESC;
-
-
--- CLEAN 6 — Simplify loan_status
-UPDATE loans_raw
-SET loan_status = 'Fully Paid'
-WHERE loan_status = 
-    'Does not meet the credit policy. Status:Fully Paid';
-
-UPDATE loans_raw
-SET loan_status = 'Charged Off'
-WHERE loan_status = 
-    'Does not meet the credit policy. Status:Charged Off';
-
--- Verify
-SELECT loan_status, COUNT(*) AS total
-FROM loans_raw
-GROUP BY loan_status
-ORDER BY total DESC;
-
-
--- Final check after all cleaning
-SELECT 'After Cleaning' AS stage,
-    COUNT(*) AS total_records
+-- Verify the original indicator flags agree with the preserved values.
+-- Expected: zero mismatches for each flag.
+SELECT
+    COUNT(*) FILTER (WHERE flag_income_extreme IS DISTINCT FROM CASE WHEN annual_inc > 1000000 THEN 1 ELSE 0 END) AS income_flag_mismatches,
+    COUNT(*) FILTER (WHERE flag_high_utilization IS DISTINCT FROM CASE WHEN revol_util > 100 THEN 1 ELSE 0 END) AS utilization_flag_mismatches,
+    COUNT(*) FILTER (WHERE flag_dti_negative IS DISTINCT FROM CASE WHEN dti < 0 THEN 1 ELSE 0 END) AS dti_flag_mismatches,
+    COUNT(*) FILTER (WHERE flag_home_nonstandard IS DISTINCT FROM CASE WHEN home_ownership IN ('ANY', 'OTHER', 'NONE') THEN 1 ELSE 0 END) AS home_flag_mismatches
 FROM loans_raw;

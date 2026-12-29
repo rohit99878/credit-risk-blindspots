@@ -1,0 +1,38 @@
+version: 2
+models:
+  - name: stg_loans
+    description: Standardized loan records preserving missing numeric values and audit flags.
+    columns:
+      - name: id
+        data_tests: [not_null, unique]
+      - name: quality_label
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ['CLEAN', 'MINOR_ISSUE', 'SUSPECT', 'DIRTY']
+      - name: is_default
+        description: Nullable observed outcome; NULL means unknown.
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: [0, 1]
+                quote: false
+  - name: mart_credit_risk
+    description: Loan-level descriptive risk segmentation, not a predictive model.
+    columns:
+      - name: id
+        data_tests: [not_null, unique]
+      - name: dti_category
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ['Unknown', 'Healthy', 'Manageable', 'Elevated', 'Risky']
+      - name: default_with_quality_flags
+        description: Known default with at least one selected quality flag; NULL for unknown outcomes.
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: [0, 1]
+                quote: false
