@@ -8,3 +8,5 @@ __pycache__/
 target/
 dbt_packages/
 logs/
+
+!dashboard/Credit_Risk_Blind_Spots.pbix
